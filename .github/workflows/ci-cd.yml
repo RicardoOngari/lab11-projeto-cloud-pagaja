@@ -1,0 +1,110 @@
+# ---------------------------------------------------------------
+# LAB11 - Projeto Cloud - Fase 3: Pipeline CI/CD (GitHub Actions)
+# Case 4 - PagaJá (Fintech)
+#
+#  CI  -> valida o HTML, builda a imagem Docker e testa o container
+#  CD  -> envia a imagem para a EC2 e faz o deploy via SSH
+#  Pós-deploy -> confere se a página respondeu no IP público
+#
+#  Secrets necessários: EC2_HOST (IP público) e EC2_SSH_KEY (.pem)
+# ---------------------------------------------------------------
+name: CI/CD - One-page na AWS EC2
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:   # permite rodar manualmente pela aba Actions
+
+env:
+  IMAGE_NAME: lab11-onepage
+  INSTANCE_LABEL: web-srv-01   # nome da instância EC2 (aparece no rodapé da página)
+
+jobs:
+  # ======================= CI =======================
+  ci:
+    name: CI - Validar, buildar e testar
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v4
+
+      - name: Validar HTML (htmlhint)
+        run: npx --yes htmlhint "site/**/*.html"
+
+      - name: Build da imagem Docker (Dockerfile)
+        run: docker build -t $IMAGE_NAME:${{ github.sha }} .
+
+      - name: Subir container de teste
+        run: docker run -d --name teste -p 8080:80 -e INSTANCE_LABEL=ci-test $IMAGE_NAME:${{ github.sha }}
+
+      - name: Smoke test (health + conteúdo + rótulo)
+        run: |
+          sleep 3
+          curl -fsS http://localhost:8080/health
+          curl -fsS http://localhost:8080/ | grep -q "PagaJá"
+          curl -fsS http://localhost:8080/ | grep -q 'INSTANCE_LABEL = "ci-test"'
+          echo "Página respondeu e o rótulo foi injetado corretamente."
+
+      - name: Remover container de teste
+        if: always()
+        run: docker rm -f teste
+
+      - name: Empacotar imagem (artefato do build)
+        run: docker save $IMAGE_NAME:${{ github.sha }} | gzip > image.tar.gz
+
+      - name: Publicar artefato
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-image
+          path: image.tar.gz
+          retention-days: 7
+
+  # ======================= CD =======================
+  deploy:
+    name: CD - Deploy na EC2
+    needs: ci
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    environment: producao
+    steps:
+      - name: Baixar artefato da imagem
+        uses: actions/download-artifact@v4
+        with:
+          name: docker-image
+
+      - name: Copiar imagem para a EC2
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          source: image.tar.gz
+          target: /home/ec2-user/
+
+      - name: Deploy via SSH (docker load + run)
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ec2-user
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            gunzip -c /home/ec2-user/image.tar.gz | docker load
+            docker rm -f onepage || true
+            docker run -d --name onepage --restart unless-stopped \
+              -p 80:80 -e INSTANCE_LABEL="${{ env.INSTANCE_LABEL }}" ${{ env.IMAGE_NAME }}:${{ github.sha }}
+            rm -f /home/ec2-user/image.tar.gz
+            docker image prune -af --filter "until=24h" || true
+            docker ps --filter name=onepage
+
+      - name: Verificar página no ar (pós-deploy)
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS http://${{ secrets.EC2_HOST }}/health; then
+              echo "Deploy OK: http://${{ secrets.EC2_HOST }}"; exit 0
+            fi
+            sleep 5
+          done
+          echo "Página não respondeu após o deploy"; exit 1
